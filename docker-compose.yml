@@ -1,0 +1,101 @@
+# Local / single-host deployment. `cp .env.example .env`, fill SECRET_KEY + DATA_ENCRYPTION_KEY, then:
+#   docker compose up -d --build
+#   docker compose run --rm api python -m app.cli seed --email you@example.com --password '...'   (optional demo data)
+# Mailpit (http://localhost:8025) captures all outgoing email in this setup.
+x-app: &app
+  build: .
+  image: aidash:local
+  env_file:
+    - path: .env
+      required: false   # without it: development defaults (insecure keys, ENV=development)
+  environment:
+    DATABASE_URL: postgresql+psycopg://aidash:${POSTGRES_PASSWORD:-aidash}@postgres:5432/aidash
+    REDIS_URL: redis://redis:6379/0
+    SMTP_HOST: ${SMTP_HOST:-mailpit}
+    SMTP_PORT: ${SMTP_PORT:-1025}
+    SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+    APP_BASE_URL: ${APP_BASE_URL:-http://localhost:${API_PORT:-8000}}
+    API_BASE_URL: ${API_BASE_URL:-http://localhost:${API_PORT:-8000}}
+    CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:${API_PORT:-8000}}
+    COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    ENV: ${ENV:-development}
+  volumes:
+    - appdata:/data
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: aidash
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aidash}
+      POSTGRES_DB: aidash
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aidash"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["python", "-m", "app.cli", "migrate"]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    ports: ["${API_PORT:-8000}:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.cli", "healthcheck", "worker"]
+      interval: 15s
+      timeout: 10s
+      start_period: 20s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  beat:
+    <<: *app
+    command: ["python", "-m", "app.beat"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.cli", "healthcheck", "beat"]
+      interval: 15s
+      timeout: 10s
+      start_period: 20s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["8025:8025"]
+    restart: unless-stopped
+
+  clamav:
+    image: clamav/clamav:stable
+    profiles: ["scan"]          # docker compose --profile scan up -d ; then set CLAMAV_HOST=clamav
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  appdata:

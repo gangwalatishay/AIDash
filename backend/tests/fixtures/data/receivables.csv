@@ -1,0 +1,4 @@
+Invoice No,Customer,Invoice Date,Due Date,Amount Due
+I1,Acme,2025-05-01,2025-05-31,1000
+I2,Acme,2025-02-01,2025-03-01,4000
+I3,Bolt,2025-06-20,2025-07-20,2500

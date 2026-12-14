@@ -1,0 +1,5 @@
+SKU,Item Name,Qty On Hand,Unit Cost,Reorder Point,Lead Time (days),Last Movement Date,Supplier
+SKU-FAST,Fast mover,20,10,15,10,2025-06-28,Acme
+SKU-DEAD,Old stock,50,40,5,30,2024-06-01,Acme
+SKU-SLOW,Slow item,10,5,2,14,2025-03-01,Bolt
+SKU-BULK,Bulk item,900,2,10,7,2025-06-25,Bolt

@@ -1,0 +1,120 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: aidash, POSTGRES_PASSWORD: aidash, POSTGRES_DB: aidash_test }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U aidash" --health-interval 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 20
+    defaults: { run: { working-directory: backend } }
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://aidash:aidash@localhost:5432/aidash_test
+      TEST_REDIS_URL: redis://localhost:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { python-version: "3.12", enable-cache: true }
+      - run: uv sync --frozen
+      - run: uv run python -m app.cli install-duckdb-extensions
+      - run: uv run ruff check app tests scripts
+      - run: uv run mypy app
+      - name: tests (engines + security + connectors coverage gate 80%)
+        run: uv run pytest -q --cov=app/engine --cov=app/security --cov=app/connectors --cov-report=term --cov-fail-under=80
+      - name: dependency audit
+        run: uvx pip-audit --strict -r <(uv export --frozen --no-dev --no-hashes) || echo "::warning::pip-audit reported issues"
+
+  web:
+    runs-on: ubuntu-24.04
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci
+      - run: npx tsc --noEmit -p .
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high
+
+  e2e:
+    # boots the production image with docker compose and drives the full user journey in Chromium
+    needs: [backend, web]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json }
+      - uses: astral-sh/setup-uv@v6
+        with: { python-version: "3.12" }
+      - name: start stack
+        run: |
+          API_PORT=8000 docker compose -p aidash up -d --build --wait --wait-timeout 300 api worker beat mailpit
+          curl -fsS localhost:8000/api/readyz
+      - name: sample files
+        run: cd backend && uv run --no-project --with openpyxl --with xlwt python scripts/make_sample_data.py /tmp/samples
+      - run: cd web && npm ci && npx playwright install --with-deps chromium
+      - name: journey
+        run: cd web && CI=1 E2E_BASE_URL=http://localhost:8000 E2E_SAMPLES_DIR=/tmp/samples npx playwright test journey
+      - if: failure()
+        run: docker compose -p aidash logs --no-color > compose.log
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-debug
+          path: |
+            compose.log
+            web/playwright-report
+            web/test-results
+
+  image:
+    # publishes the image only from main, using GitHub OIDC -> AWS (no long-lived keys). Configure:
+    #   vars.AWS_REGION, vars.ECR_REPOSITORY, secrets.AWS_DEPLOY_ROLE_ARN   (see docs/DEPLOYMENT.md)
+    if: github.ref == 'refs/heads/main' && vars.ECR_REPOSITORY != ''
+    needs: [e2e]
+    runs-on: ubuntu-24.04
+    permissions: { contents: read, id-token: write }
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: { role-to-assume: "${{ secrets.AWS_DEPLOY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}" }
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - id: push
+        run: |
+          IMAGE=${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: [image]
+    runs-on: ubuntu-24.04
+    environment: production          # protect with required reviewers in repo settings
+    permissions: { contents: read, id-token: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: { role-to-assume: "${{ secrets.AWS_DEPLOY_ROLE_ARN }}", aws-region: "${{ vars.AWS_REGION }}" }
+      - name: migrate, then roll out api/worker/beat (ECS); automatic rollback via deployment circuit breaker
+        run: ./deploy/aws/deploy.sh "${{ needs.image.outputs.image }}"

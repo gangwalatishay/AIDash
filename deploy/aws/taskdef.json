@@ -1,0 +1,41 @@
+{
+  "family": "aidash-api",
+  "requiresCompatibilities": ["FARGATE"],
+  "networkMode": "awsvpc",
+  "cpu": "2048",
+  "memory": "4096",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/aidash-ecs-execution",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/aidash-app",
+  "containerDefinitions": [
+    {
+      "name": "app",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/aidash:TAG",
+      "essential": true,
+      "portMappings": [{ "containerPort": 8000 }],
+      "readonlyRootFilesystem": false,
+      "environment": [
+        { "name": "ENV", "value": "production" },
+        { "name": "STORAGE_BACKEND", "value": "s3" },
+        { "name": "S3_BUCKET", "value": "aidash-prod-data" },
+        { "name": "S3_REGION", "value": "REGION" },
+        { "name": "COOKIE_SECURE", "value": "true" },
+        { "name": "APP_BASE_URL", "value": "https://bi.example.com" },
+        { "name": "API_BASE_URL", "value": "https://bi.example.com" },
+        { "name": "CORS_ORIGINS", "value": "https://bi.example.com" }
+      ],
+      "secrets": [
+        { "name": "DATABASE_URL", "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:aidash/prod:DATABASE_URL::" },
+        { "name": "REDIS_URL", "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:aidash/prod:REDIS_URL::" },
+        { "name": "SECRET_KEY", "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:aidash/prod:SECRET_KEY::" },
+        { "name": "DATA_ENCRYPTION_KEY", "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:aidash/prod:DATA_ENCRYPTION_KEY::" },
+        { "name": "SMTP_PASSWORD", "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:aidash/prod:SMTP_PASSWORD::" },
+        { "name": "ANTHROPIC_API_KEY", "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:aidash/prod:ANTHROPIC_API_KEY::" }
+      ],
+      "healthCheck": { "command": ["CMD-SHELL", "curl -fsS http://localhost:8000/api/healthz || exit 1"], "interval": 15, "timeout": 3, "retries": 3, "startPeriod": 30 },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": { "awslogs-group": "/aidash/api", "awslogs-region": "REGION", "awslogs-stream-prefix": "app" }
+      }
+    }
+  ]
+}
